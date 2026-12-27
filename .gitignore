@@ -1,0 +1,10 @@
+node_modules/
+.npm-cache/
+tests/screenshots/
+tests/.profile/
+tests/.other-profile/
+tests/.import/
+tests/.file-profile/
+tests/.file-import.json
+tests/.screenshot-fixture/
+test-results/

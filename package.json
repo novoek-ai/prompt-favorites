@@ -1,0 +1,16 @@
+{
+  "name": "prompt-favorites",
+  "version": "1.0.0",
+  "private": true,
+  "description": "浏览器本地保存的提示词模板收藏夹：搜索、筛选、一键复制、编辑删除、JSON 导出与导入备份。",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node tests/e2e.mjs",
+    "test:file": "node tests/file-check.mjs",
+    "screenshots": "node tests/screenshots.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}
