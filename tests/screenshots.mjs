@@ -81,6 +81,9 @@ try {
     deviceScaleFactor: 1
   });
   const page = await context.newPage();
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], {
+    origin: new URL(baseUrl).origin
+  });
   await page.goto(baseUrl, { waitUntil: 'networkidle' });
 
   await page.screenshot({ path: path.join(outputDir, 'desktop.png') });
@@ -118,6 +121,27 @@ try {
   await page.locator('#import-cancel').click();
   await page.locator('#import-dialog').waitFor({ state: 'hidden' });
 
+  // 置顶「做新功能」，再复制「解释概念」留下最近使用时间，刷新后截一张新排序的图。
+  await page
+    .locator('.prompt-card')
+    .filter({ hasText: '做新功能' })
+    .locator('[data-action="pin"]')
+    .click();
+  await page
+    .locator('.prompt-card')
+    .filter({ hasText: '解释概念' })
+    .locator('[data-action="copy"]')
+    .click();
+  await page.waitForFunction(() => {
+    const stored = JSON.parse(localStorage.getItem('prompt-favorites:v1'));
+    return stored.prompts.some((prompt) => typeof prompt.lastUsedAt === 'string');
+  });
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.screenshot({
+    path: path.join(outputDir, 'desktop-pinned.png'),
+    fullPage: true
+  });
+
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload({ waitUntil: 'networkidle' });
   await page.screenshot({ path: path.join(outputDir, 'mobile.png'), fullPage: true });
@@ -132,7 +156,7 @@ try {
   await page.locator('#import-dialog').waitFor({ state: 'hidden' });
 
   await context.close();
-  console.log(`已生成 7 张界面截图：${outputDir}`);
+  console.log(`已生成 8 张界面截图：${outputDir}`);
 } finally {
   if (browser) await browser.close();
   if (serverProcess) serverProcess.kill();

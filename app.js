@@ -130,7 +130,9 @@
         tags: seed.tags.slice(),
         content: seed.content,
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        pinned: false,
+        lastUsedAt: null
       };
     });
   }
@@ -187,11 +189,20 @@
       }
 
       const seenIds = new Set();
+      let needsMigration = false;
       const prompts = data.prompts.map(function (prompt) {
         if (!isValidPrompt(prompt) || seenIds.has(prompt.id)) {
           throw new Error('Invalid prompt');
         }
         seenIds.add(prompt.id);
+        const pinned = typeof prompt.pinned === 'boolean' ? prompt.pinned : false;
+        if (typeof prompt.pinned !== 'boolean') {
+          needsMigration = true;
+        }
+        const lastUsedAt = normalizeStoredLastUsedAt(prompt.lastUsedAt);
+        if (prompt.lastUsedAt !== null && prompt.lastUsedAt !== lastUsedAt) {
+          needsMigration = true;
+        }
         return {
           id: prompt.id,
           title: prompt.title,
@@ -200,9 +211,21 @@
           }),
           content: prompt.content,
           createdAt: typeof prompt.createdAt === 'string' ? prompt.createdAt : '',
-          updatedAt: typeof prompt.updatedAt === 'string' ? prompt.updatedAt : ''
+          updatedAt: typeof prompt.updatedAt === 'string' ? prompt.updatedAt : '',
+          pinned: pinned,
+          lastUsedAt: lastUsedAt
         };
       });
+
+      if (needsMigration) {
+        const migrated = persistPrompts(prompts);
+        return {
+          prompts: prompts,
+          warning: migrated
+            ? null
+            : '旧版收藏已补齐置顶和最近使用字段，但无法写回浏览器本地存储，刷新后可能不会保留。'
+        };
+      }
 
       return { prompts: prompts, warning: null };
     } catch (error) {
@@ -229,6 +252,14 @@
     } catch (error) {
       return false;
     }
+  }
+
+  function normalizeStoredLastUsedAt(value) {
+    if (typeof value !== 'string' || !value.trim()) {
+      return null;
+    }
+    const time = Date.parse(value);
+    return Number.isNaN(time) ? null : new Date(time).toISOString();
   }
 
   function bindEvents() {
@@ -444,8 +475,47 @@
     return query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   }
 
+  function getLastUsedTime(prompt) {
+    return typeof prompt.lastUsedAt === 'string' ? Date.parse(prompt.lastUsedAt) : NaN;
+  }
+
+  function sortPromptsForDisplay(prompts) {
+    return prompts
+      .map(function (prompt, index) {
+        return { prompt: prompt, index: index };
+      })
+      .sort(function (a, b) {
+        const aPinned = a.prompt.pinned === true;
+        const bPinned = b.prompt.pinned === true;
+        if (aPinned !== bPinned) {
+          return aPinned ? -1 : 1;
+        }
+        // 置顶组内部保持原有相对顺序。
+        if (aPinned) {
+          return a.index - b.index;
+        }
+
+        const aUsed = getLastUsedTime(a.prompt);
+        const bUsed = getLastUsedTime(b.prompt);
+        const aHasUsed = Number.isFinite(aUsed);
+        const bHasUsed = Number.isFinite(bUsed);
+        if (aHasUsed && bHasUsed) {
+          if (aUsed !== bUsed) {
+            return bUsed - aUsed;
+          }
+        } else if (aHasUsed !== bHasUsed) {
+          return aHasUsed ? -1 : 1;
+        }
+        // 都没用过，或使用时间相同：保持原有相对顺序。
+        return a.index - b.index;
+      })
+      .map(function (entry) {
+        return entry.prompt;
+      });
+  }
+
   function getFilteredPrompts(tokens) {
-    return state.prompts.filter(function (prompt) {
+    const filtered = state.prompts.filter(function (prompt) {
       if (state.activeTag !== null && !prompt.tags.includes(state.activeTag)) {
         return false;
       }
@@ -458,6 +528,7 @@
         return haystack.includes(token);
       });
     });
+    return sortPromptsForDisplay(filtered);
   }
 
   function renderList() {
@@ -568,6 +639,13 @@
     title.id = titleId;
     title.textContent = prompt.title;
 
+    const pinned = prompt.pinned === true;
+    card.querySelector('.pinned-badge').hidden = !pinned;
+    const pinButton = card.querySelector('[data-action="pin"]');
+    pinButton.setAttribute('aria-pressed', String(pinned));
+    pinButton.setAttribute('aria-label', (pinned ? '取消置顶「' : '置顶「') + prompt.title + '」');
+    pinButton.querySelector('.pin-label').textContent = pinned ? '取消置顶' : '置顶';
+
     const tags = card.querySelector('.card-tags');
     prompt.tags.forEach(function (tag) {
       const button = document.createElement('button');
@@ -655,6 +733,9 @@
     }
 
     switch (button.dataset.action) {
+      case 'pin':
+        togglePinned(prompt);
+        break;
       case 'copy':
         copyPrompt(prompt, button);
         break;
@@ -679,6 +760,23 @@
       state.expandedIds.add(prompt.id);
     }
     applyExpandedState(card, prompt);
+  }
+
+  function togglePinned(prompt) {
+    const pinned = !prompt.pinned;
+    const nextPrompts = state.prompts.map(function (item) {
+      return item.id === prompt.id ? Object.assign({}, item, { pinned: pinned }) : item;
+    });
+
+    if (!persistPrompts(nextPrompts)) {
+      showToast('置顶失败：浏览器本地存储不可用，请稍后重试。', 'error', 4000);
+      return;
+    }
+
+    state.prompts = nextPrompts;
+    renderList();
+    focusCardAction(prompt.id, 'pin');
+    showToast(pinned ? '已置顶' : '已取消置顶');
   }
 
   function clearAllFilters() {
@@ -804,7 +902,9 @@
         tags: tags,
         content: content,
         createdAt: existing.createdAt,
-        updatedAt: now
+        updatedAt: now,
+        pinned: existing.pinned === true,
+        lastUsedAt: existing.lastUsedAt || null
       };
       nextPrompts = state.prompts.map(function (prompt) {
         return prompt.id === existing.id ? savedPrompt : prompt;
@@ -824,7 +924,9 @@
         tags: tags,
         content: content,
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        pinned: false,
+        lastUsedAt: null
       };
       nextPrompts = [savedPrompt].concat(state.prompts);
     }
@@ -844,7 +946,14 @@
 
     dom.promptDialog.close();
     renderAll();
-    showToast(wasEditing ? '已保存修改' : '已保存，新提示词已放在最前面');
+    let savedMessage = '已保存修改';
+    if (!wasEditing) {
+      const hasPinned = nextPrompts.some(function (prompt) {
+        return prompt.pinned === true;
+      });
+      savedMessage = hasPinned ? '已保存，新提示词已加入收藏' : '已保存，新提示词已放在最前面';
+    }
+    showToast(savedMessage);
     focusCard(savedPrompt.id);
   }
 
@@ -931,12 +1040,27 @@
     dom.formError.hidden = true;
   }
 
-  function focusCard(id) {
+  function findCard(id) {
     const card = Array.from(dom.promptList.querySelectorAll('.prompt-card')).find(function (item) {
       return item.dataset.id === id;
     });
+    return card || null;
+  }
+
+  function focusCard(id) {
+    const card = findCard(id);
     if (card) {
       card.focus({ preventScroll: true });
+    } else {
+      dom.listHeading.focus({ preventScroll: true });
+    }
+  }
+
+  function focusCardAction(id, action) {
+    const card = findCard(id);
+    const button = card ? card.querySelector('[data-action="' + action + '"]') : null;
+    if (button) {
+      button.focus({ preventScroll: true });
     } else {
       dom.listHeading.focus({ preventScroll: true });
     }
@@ -1008,7 +1132,9 @@
             tags: prompt.tags.slice(),
             content: prompt.content,
             createdAt: prompt.createdAt,
-            updatedAt: prompt.updatedAt
+            updatedAt: prompt.updatedAt,
+            pinned: prompt.pinned === true,
+            lastUsedAt: normalizeStoredLastUsedAt(prompt.lastUsedAt)
           };
         })
       };
@@ -1155,7 +1281,10 @@
         tags: tags,
         content: item.content,
         createdAt: createdAt,
-        updatedAt: normalizeBackupDate(item.updatedAt, createdAt)
+        updatedAt: normalizeBackupDate(item.updatedAt, createdAt),
+        // 旧版备份没有这两个字段时按“未置顶、未使用”恢复。
+        pinned: item.pinned === true,
+        lastUsedAt: normalizeStoredLastUsedAt(item.lastUsedAt)
       };
     });
 
@@ -1348,7 +1477,9 @@
       tags: prompt.tags.slice(),
       content: prompt.content,
       createdAt: prompt.createdAt,
-      updatedAt: prompt.updatedAt
+      updatedAt: prompt.updatedAt,
+      pinned: prompt.pinned === true,
+      lastUsedAt: prompt.lastUsedAt || null
     };
   }
 
@@ -1389,6 +1520,18 @@
     }, typeof duration === 'number' ? duration : TOAST_DEFAULT_MS);
   }
 
+  function getNextLastUsedAt() {
+    let latest = Date.now() - 1;
+    state.prompts.forEach(function (item) {
+      const time = getLastUsedTime(item);
+      if (Number.isFinite(time) && time > latest) {
+        latest = time;
+      }
+    });
+    // 连续快速复制时也保证后一次的时间严格更新，排序不会因同一毫秒而摇摆。
+    return new Date(latest + 1).toISOString();
+  }
+
   async function copyPrompt(prompt, button) {
     let copied = false;
     try {
@@ -1402,13 +1545,43 @@
       return;
     }
 
+    const hadFocus = document.activeElement === button;
+    const current = state.prompts.find(function (item) {
+      return item.id === prompt.id;
+    });
+    let usageSaved = true;
+
+    if (current) {
+      const usedAt = getNextLastUsedAt();
+      const nextPrompts = state.prompts.map(function (item) {
+        return item.id === current.id ? Object.assign({}, item, { lastUsedAt: usedAt }) : item;
+      });
+      usageSaved = persistPrompts(nextPrompts);
+      if (usageSaved) {
+        state.prompts = nextPrompts;
+        renderList();
+        const movedCard = findCard(prompt.id);
+        const movedButton = movedCard ? movedCard.querySelector('[data-action="copy"]') : null;
+        if (movedButton) {
+          button = movedButton;
+        }
+        if (hadFocus && button.isConnected) {
+          button.focus({ preventScroll: true });
+        }
+      }
+    }
+
     const label = button.querySelector('.btn-label');
     const use = button.querySelector('use');
     label.textContent = '已复制';
     use.setAttribute('href', '#icon-check');
     button.classList.add('is-copied');
     button.setAttribute('aria-label', '已复制「' + prompt.title + '」的正文');
-    showToast('已复制完整正文');
+    showToast(
+      usageSaved ? '已复制完整正文' : '已复制完整正文，但使用时间未能保存。',
+      usageSaved ? undefined : 'error',
+      usageSaved ? undefined : 5000
+    );
 
     const previousTimer = copyTimers.get(button);
     if (previousTimer) {

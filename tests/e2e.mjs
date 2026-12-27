@@ -48,6 +48,79 @@ const SEEDS = [
   }
 ];
 
+// 升级前的本地数据形态：没有 pinned / lastUsedAt 字段。
+const LEGACY_PROMPTS = SEEDS.map((seed, index) => ({
+  id: 'legacy-' + ['fix', 'feature', 'explain'][index],
+  title: seed.title,
+  tags: seed.tags.slice(),
+  content: seed.content,
+  createdAt: '2025-0' + (index + 1) + '-01T08:00:00.000Z',
+  updatedAt: '2025-0' + (index + 1) + '-15T12:30:00.000Z'
+}));
+
+// 用于验证置顶、最近使用、从未使用三种排序的组合数据。
+const SORT_FIXTURE = [
+  {
+    id: 'sort-a',
+    title: '甲·普通开发',
+    tags: ['共用', '开发'],
+    content: '共同关键词：排序验证。\n甲没有用过。',
+    createdAt: '2025-03-01T08:00:00.000Z',
+    updatedAt: '2025-03-01T08:00:00.000Z',
+    pinned: false,
+    lastUsedAt: null
+  },
+  {
+    id: 'sort-b',
+    title: '乙·置顶开发',
+    tags: ['共用', '开发'],
+    content: '共同关键词：排序验证。\n乙置顶，从未使用。',
+    createdAt: '2025-03-02T08:00:00.000Z',
+    updatedAt: '2025-03-02T08:00:00.000Z',
+    pinned: true,
+    lastUsedAt: null
+  },
+  {
+    id: 'sort-c',
+    title: '丙·普通学习',
+    tags: ['共用', '学习'],
+    content: '共同关键词：排序验证。\n丙没有用过。',
+    createdAt: '2025-03-03T08:00:00.000Z',
+    updatedAt: '2025-03-03T08:00:00.000Z',
+    pinned: false,
+    lastUsedAt: null
+  },
+  {
+    id: 'sort-d',
+    title: '丁·最近使用',
+    tags: ['共用', '学习'],
+    content: '共同关键词：排序验证。\n丁最近用过。',
+    createdAt: '2025-03-04T08:00:00.000Z',
+    updatedAt: '2025-03-04T08:00:00.000Z',
+    pinned: false,
+    lastUsedAt: '2025-03-06T09:00:00.000Z'
+  },
+  {
+    id: 'sort-e',
+    title: '戊·较早使用',
+    tags: ['共用', '开发'],
+    content: '共同关键词：排序验证。\n戊较早用过。',
+    createdAt: '2025-03-05T08:00:00.000Z',
+    updatedAt: '2025-03-05T08:00:00.000Z',
+    pinned: false,
+    lastUsedAt: '2025-03-05T09:00:00.000Z'
+  }
+];
+
+const LOCAL_ONLY_PROMPT = {
+  id: 'local-only',
+  title: '只在本机的条目',
+  tags: ['本地'],
+  content: '这条只在本机，不来自备份。',
+  createdAt: '2025-04-01T08:00:00.000Z',
+  updatedAt: '2025-04-02T08:00:00.000Z'
+};
+
 const WORK_TITLE = '写周报';
 const WORK_TITLE_V2 = '写周报（新版）';
 const WORK_CONTENT_V1 = '目标：把本周的进展、风险和下一步写清楚。\n验收：每条结论都有事实依据。';
@@ -166,6 +239,32 @@ async function clipboardText() {
 function normalizeClipboard(value) {
   // Windows 剪贴板使用 CRLF 表示换行；比较时统一为正文使用的 LF。
   return value.replace(/\r\n/g, '\n');
+}
+
+async function replaceStoredPrompts(prompts) {
+  await page.evaluate(
+    ({ key, payload }) => window.localStorage.setItem(key, JSON.stringify(payload)),
+    { key: STORAGE_KEY, payload: { version: 1, prompts } }
+  );
+  await page.reload({ waitUntil: 'networkidle' });
+}
+
+async function copyAndWait(title, expectedContent) {
+  await cardByTitle(title).locator('[data-action="copy"]').click();
+  await page.waitForFunction((cardTitle) => {
+    const card = Array.from(document.querySelectorAll('.prompt-card')).find(
+      (item) => item.querySelector('.card-title')?.textContent === cardTitle
+    );
+    const button = card && card.querySelector('[data-action="copy"]');
+    return Boolean(button && button.classList.contains('is-copied'));
+  }, title);
+  const copied = await clipboardText();
+  assert.equal(normalizeClipboard(copied), expectedContent);
+}
+
+function withoutSortingFields(prompt) {
+  const { pinned, lastUsedAt, ...original } = prompt;
+  return original;
 }
 
 async function run() {
@@ -348,6 +447,8 @@ async function run() {
     assert.deepEqual(stored.prompts[0].tags, ['工作', '汇报']);
     assert.equal(stored.prompts[0].content, WORK_CONTENT_V1);
     assert.equal(typeof stored.prompts[0].id, 'string');
+    assert.equal(stored.prompts[0].pinned, false);
+    assert.equal(stored.prompts[0].lastUsedAt, null);
 
     await page.reload({ waitUntil: 'networkidle' });
     assert.deepEqual(await visibleTitles(), [WORK_TITLE, ...SEEDS.map((seed) => seed.title)]);
@@ -358,7 +459,8 @@ async function run() {
 
   await runTest('一键复制：剪贴板是完整正文，按钮与浮层都提示「已复制」', async () => {
     const card = cardByTitle(WORK_TITLE);
-    const copyButton = card.getByRole('button', { name: '复制「' + WORK_TITLE + '」的正文' });
+    // 复制后列表会按最近使用重排并重建，用 data 属性定位最新的那个按钮。
+    const copyButton = card.locator('[data-action="copy"]');
     await copyButton.click();
 
     let copied = '';
@@ -570,7 +672,12 @@ async function run() {
     assert.equal(stored.prompts.length, 5);
     assert.deepEqual(stored.prompts.map((prompt) => prompt.title), mergedTitles);
     assert.equal(stored.prompts[1].title, '修页面问题');
-    assert.deepEqual(stored.prompts[4], mergeBackup.prompts[3]);
+    // 旧版备份没有新字段：导入时只补默认值，原有字段原样保留。
+    assert.deepEqual(stored.prompts[4], {
+      ...mergeBackup.prompts[3],
+      pinned: false,
+      lastUsedAt: null
+    });
 
     await page.reload({ waitUntil: 'networkidle' });
     assert.deepEqual(await visibleTitles(), mergedTitles);
@@ -762,7 +869,7 @@ async function run() {
     await page.locator('#clear-search').click();
     assert.equal((await visibleTitles()).length, 3);
 
-    const copyButton = cardByTitle('解释概念').getByRole('button', { name: '复制「解释概念」的正文' });
+    const copyButton = cardByTitle('解释概念').locator('[data-action="copy"]');
     await copyButton.click();
     let copied = '';
     for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -859,13 +966,453 @@ async function run() {
       );
 
       await page.reload({ waitUntil: 'networkidle' });
-      assert.deepEqual(await visibleTitles(), SEEDS.map((seed) => seed.title));
+      // 上一组在手机上复制过「解释概念」，它应仍是未置顶条目里最近使用的一条。
+      assert.deepEqual(await visibleTitles(), ['解释概念', '修页面问题', '做新功能']);
       assert.equal((await readStored()).prompts.length, 3);
       assert.equal(await cardByTitle('另一位访客的收藏').count(), 0);
     } finally {
       if (otherContext) await otherContext.close();
       await rm(otherProfileDir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+
+  await runTest('数据兼容：旧版本地数据自动补默认值并写回，原条目一条不丢、字段不变', async () => {
+    await replaceStoredPrompts(LEGACY_PROMPTS);
+    const migrated = await readStored();
+    assert.deepEqual(migrated, {
+      version: 1,
+      prompts: LEGACY_PROMPTS.map((prompt) => ({
+        ...prompt,
+        pinned: false,
+        lastUsedAt: null
+      }))
+    });
+    assert.deepEqual(await visibleTitles(), LEGACY_PROMPTS.map((prompt) => prompt.title));
+
+    for (const prompt of LEGACY_PROMPTS) {
+      const card = cardByTitle(prompt.title);
+      assert.equal(await card.locator('.pinned-badge').isVisible(), false);
+      assert.equal(await card.locator('.pin-label').textContent(), '置顶');
+      assert.equal(await card.locator('[data-action="pin"]').getAttribute('aria-pressed'), 'false');
+      assert.equal(await card.locator('[data-action="pin"]').getAttribute('aria-label'), '置顶「' + prompt.title + '」');
+    }
+
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await readStored(), migrated);
+    assert.deepEqual(await visibleTitles(), LEGACY_PROMPTS.map((prompt) => prompt.title));
+  });
+
+  await runTest('置顶：点一下置顶并刷新仍在最前，取消置顶并刷新恢复原顺序', async () => {
+    await replaceStoredPrompts(LEGACY_PROMPTS);
+    const before = await readStored();
+    await cardByTitle('做新功能').locator('[data-action="pin"]').click();
+
+    assert.deepEqual(await visibleTitles(), ['做新功能', '修页面问题', '解释概念']);
+    assert.equal(await page.locator('#toast-message').textContent(), '已置顶');
+    let pinnedCard = cardByTitle('做新功能');
+    assert.equal(await pinnedCard.locator('.pinned-badge').isVisible(), true);
+    assert.equal(await pinnedCard.locator('.pinned-badge').textContent(), '置顶');
+    assert.equal(await pinnedCard.locator('.pin-label').textContent(), '取消置顶');
+    assert.equal(await pinnedCard.locator('[data-action="pin"]').getAttribute('aria-pressed'), 'true');
+    assert.equal(await pinnedCard.locator('[data-action="pin"]').getAttribute('aria-label'), '取消置顶「做新功能」');
+    assert.equal(await cardByTitle('修页面问题').locator('.pinned-badge').isVisible(), false);
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset.action), 'pin');
+
+    let stored = await readStored();
+    assert.equal(stored.prompts.length, 3);
+    assert.deepEqual(
+      stored.prompts,
+      before.prompts.map((prompt) =>
+        prompt.id === 'legacy-feature' ? { ...prompt, pinned: true } : prompt
+      )
+    );
+
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await visibleTitles(), ['做新功能', '修页面问题', '解释概念']);
+    assert.deepEqual(await readStored(), stored);
+    pinnedCard = cardByTitle('做新功能');
+    assert.equal(await pinnedCard.locator('.pinned-badge').isVisible(), true);
+    assert.equal(await pinnedCard.locator('.pin-label').textContent(), '取消置顶');
+
+    await pinnedCard.locator('[data-action="pin"]').click();
+    assert.deepEqual(await visibleTitles(), ['修页面问题', '做新功能', '解释概念']);
+    assert.equal(await page.locator('#toast-message').textContent(), '已取消置顶');
+    assert.equal(await cardByTitle('做新功能').locator('.pinned-badge').isVisible(), false);
+    assert.equal(await cardByTitle('做新功能').locator('.pin-label').textContent(), '置顶');
+    assert.equal(await cardByTitle('做新功能').locator('[data-action="pin"]').getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(await readStored(), before);
+
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await visibleTitles(), ['修页面问题', '做新功能', '解释概念']);
+    assert.deepEqual(await readStored(), before);
+  });
+
+  await runTest('最近使用：复制排在后面的条目后它移到未置顶最前，刷新保持且原有内容不变', async () => {
+    await replaceStoredPrompts(LEGACY_PROMPTS);
+    const before = await readStored();
+    const copyStartedAt = Date.now();
+
+    await copyAndWait('解释概念', SEEDS[2].content);
+    assert.equal(await page.locator('#toast-message').textContent(), '已复制完整正文');
+    let stored = await readStored();
+    const explain = stored.prompts.find((prompt) => prompt.id === 'legacy-explain');
+    const explainUsedAt = Date.parse(explain.lastUsedAt);
+    assert.ok(Number.isFinite(explainUsedAt));
+    assert.ok(explainUsedAt >= copyStartedAt && explainUsedAt <= Date.now());
+    assert.equal(explain.pinned, false);
+    for (const prompt of stored.prompts.filter((item) => item.id !== 'legacy-explain')) {
+      assert.equal(prompt.pinned, false);
+      assert.equal(prompt.lastUsedAt, null);
+    }
+    assert.equal(stored.prompts.length, 3);
+    assert.deepEqual(
+      stored.prompts.map(withoutSortingFields),
+      before.prompts.map(withoutSortingFields)
+    );
+    assert.deepEqual(await visibleTitles(), ['解释概念', '修页面问题', '做新功能']);
+
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await readStored(), stored);
+    assert.deepEqual(await visibleTitles(), ['解释概念', '修页面问题', '做新功能']);
+
+    // 「做新功能」原本排在最后，再复制它应超过「解释概念」升到未置顶条目最前。
+    await copyAndWait('做新功能', SEEDS[1].content);
+    stored = await readStored();
+    const featureUsedAt = Date.parse(
+      stored.prompts.find((prompt) => prompt.id === 'legacy-feature').lastUsedAt
+    );
+    assert.ok(featureUsedAt > explainUsedAt);
+    assert.equal(
+      stored.prompts.find((prompt) => prompt.id === 'legacy-explain').lastUsedAt,
+      explain.lastUsedAt
+    );
+    assert.deepEqual(await visibleTitles(), ['做新功能', '解释概念', '修页面问题']);
+    assert.deepEqual(
+      stored.prompts.map(withoutSortingFields),
+      before.prompts.map(withoutSortingFields)
+    );
+
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await readStored(), stored);
+    assert.deepEqual(await visibleTitles(), ['做新功能', '解释概念', '修页面问题']);
+  });
+
+  await runTest('排序规则：置顶最前，未置顶按最近使用倒序，没用过的保持原相对顺序；搜索和标签筛选一致', async () => {
+    const initialOrder = ['乙·置顶开发', '丁·最近使用', '戊·较早使用', '甲·普通开发', '丙·普通学习'];
+    const afterCopyOrder = ['乙·置顶开发', '丙·普通学习', '丁·最近使用', '戊·较早使用', '甲·普通开发'];
+    await replaceStoredPrompts(SORT_FIXTURE);
+    assert.deepEqual(await visibleTitles(), initialOrder);
+
+    await search('排序验证');
+    assert.deepEqual(await visibleTitles(), initialOrder);
+    await page.locator('#clear-search').click();
+    assert.deepEqual(await visibleTitles(), initialOrder);
+
+    await tagChip('共用').click();
+    assert.deepEqual(await visibleTitles(), initialOrder);
+    await search('排序验证');
+    assert.deepEqual(await visibleTitles(), initialOrder);
+    await page.locator('#clear-filters').click();
+    assert.deepEqual(await visibleTitles(), initialOrder);
+
+    const beforeCopy = await readStored();
+    await copyAndWait('丙·普通学习', SORT_FIXTURE[2].content);
+    assert.deepEqual(await visibleTitles(), afterCopyOrder);
+    let stored = await readStored();
+    const copied = stored.prompts.find((prompt) => prompt.id === 'sort-c');
+    assert.ok(Date.parse(copied.lastUsedAt) > Date.parse(SORT_FIXTURE[3].lastUsedAt));
+    assert.equal(copied.pinned, false);
+    assert.equal(stored.prompts.find((prompt) => prompt.id === 'sort-b').pinned, true);
+    assert.equal(stored.prompts.find((prompt) => prompt.id === 'sort-b').lastUsedAt, null);
+    assert.deepEqual(
+      stored.prompts.map(withoutSortingFields),
+      beforeCopy.prompts.map(withoutSortingFields)
+    );
+    assert.deepEqual(
+      stored.prompts.map((prompt) => prompt.id),
+      beforeCopy.prompts.map((prompt) => prompt.id),
+      '展示排序不应改写底层存储顺序'
+    );
+    assert.equal(await cardByTitle('乙·置顶开发').locator('.pinned-badge').isVisible(), true);
+    assert.equal(await cardByTitle('丙·普通学习').locator('.pinned-badge').isVisible(), false);
+
+    await search('排序验证');
+    assert.deepEqual(await visibleTitles(), afterCopyOrder);
+    await page.locator('#clear-filters').click();
+    await tagChip('共用').click();
+    assert.deepEqual(await visibleTitles(), afterCopyOrder);
+    await search('排序验证');
+    assert.deepEqual(await visibleTitles(), afterCopyOrder);
+    await page.locator('#clear-filters').click();
+    assert.deepEqual(await visibleTitles(), afterCopyOrder);
+
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await readStored(), stored);
+    assert.deepEqual(await visibleTitles(), afterCopyOrder);
+  });
+
+  await runTest('编辑置顶或用过的条目：保留置顶状态与最近使用时间，刷新仍按原规则排序', async () => {
+    await replaceStoredPrompts(SORT_FIXTURE);
+    await copyAndWait('丙·普通学习', SORT_FIXTURE[2].content);
+    const before = await readStored();
+    const usedBefore = before.prompts.find((prompt) => prompt.id === 'sort-c');
+    const pinnedBefore = before.prompts.find((prompt) => prompt.id === 'sort-b');
+
+    await cardByTitle('丙·普通学习')
+      .getByRole('button', { name: '编辑「丙·普通学习」' })
+      .click();
+    await page.locator('#prompt-title').fill('丙·普通学习（已编辑）');
+    await page.locator('#prompt-tags').fill('共用，学习，更新');
+    await page.locator('#prompt-content').fill('编辑后的正文，仍保留最近使用时间。');
+    await page.locator('#save-prompt').click();
+    await page.locator('#prompt-dialog').waitFor({ state: 'hidden' });
+
+    let stored = await readStored();
+    let usedAfter = stored.prompts.find((prompt) => prompt.id === 'sort-c');
+    assert.equal(usedAfter.title, '丙·普通学习（已编辑）');
+    assert.deepEqual(usedAfter.tags, ['共用', '学习', '更新']);
+    assert.equal(usedAfter.content, '编辑后的正文，仍保留最近使用时间。');
+    assert.equal(usedAfter.pinned, false);
+    assert.equal(usedAfter.lastUsedAt, usedBefore.lastUsedAt);
+    assert.equal(usedAfter.createdAt, usedBefore.createdAt);
+    assert.notEqual(usedAfter.updatedAt, usedBefore.updatedAt);
+    assert.deepEqual(await visibleTitles(), [
+      '乙·置顶开发',
+      '丙·普通学习（已编辑）',
+      '丁·最近使用',
+      '戊·较早使用',
+      '甲·普通开发'
+    ]);
+
+    await cardByTitle('乙·置顶开发')
+      .getByRole('button', { name: '编辑「乙·置顶开发」' })
+      .click();
+    await page.locator('#prompt-title').fill('乙·置顶开发（已编辑）');
+    await page.locator('#prompt-content').fill('置顶条目的正文已修改，但置顶状态不变。');
+    await page.locator('#save-prompt').click();
+    await page.locator('#prompt-dialog').waitFor({ state: 'hidden' });
+
+    stored = await readStored();
+    const pinnedAfter = stored.prompts.find((prompt) => prompt.id === 'sort-b');
+    usedAfter = stored.prompts.find((prompt) => prompt.id === 'sort-c');
+    assert.equal(pinnedAfter.title, '乙·置顶开发（已编辑）');
+    assert.equal(pinnedAfter.content, '置顶条目的正文已修改，但置顶状态不变。');
+    assert.equal(pinnedAfter.pinned, true);
+    assert.equal(pinnedAfter.lastUsedAt, pinnedBefore.lastUsedAt);
+    assert.equal(usedAfter.lastUsedAt, usedBefore.lastUsedAt);
+    assert.deepEqual(await visibleTitles(), [
+      '乙·置顶开发（已编辑）',
+      '丙·普通学习（已编辑）',
+      '丁·最近使用',
+      '戊·较早使用',
+      '甲·普通开发'
+    ]);
+    assert.equal(await cardByTitle('乙·置顶开发（已编辑）').locator('.pinned-badge').isVisible(), true);
+
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await readStored(), stored);
+    assert.deepEqual(await visibleTitles(), [
+      '乙·置顶开发（已编辑）',
+      '丙·普通学习（已编辑）',
+      '丁·最近使用',
+      '戊·较早使用',
+      '甲·普通开发'
+    ]);
+  });
+
+  await runTest('导出再导入：JSON 带置顶与使用时间，合并和覆盖都能恢复，重复合并不产生重复条目', async () => {
+    await replaceStoredPrompts(SORT_FIXTURE);
+    const storedBeforeExport = await readStored();
+    const downloadPromise = page.waitForEvent('download');
+    await page.locator('#export-button').click();
+    const download = await downloadPromise;
+    const roundtripPath = path.join(importDir, 'roundtrip-pin-usage.json');
+    await download.saveAs(roundtripPath);
+    const backup = JSON.parse(await readFile(roundtripPath, 'utf8'));
+
+    assert.deepEqual(backup.prompts, storedBeforeExport.prompts);
+    for (const prompt of backup.prompts) {
+      assert.equal(Object.hasOwn(prompt, 'pinned'), true);
+      assert.equal(Object.hasOwn(prompt, 'lastUsedAt'), true);
+      assert.equal(typeof prompt.pinned, 'boolean');
+    }
+    assert.equal(backup.prompts.find((prompt) => prompt.id === 'sort-b').pinned, true);
+    assert.equal(backup.prompts.find((prompt) => prompt.id === 'sort-d').lastUsedAt, '2025-03-06T09:00:00.000Z');
+    assert.equal(backup.prompts.find((prompt) => prompt.id === 'sort-e').lastUsedAt, '2025-03-05T09:00:00.000Z');
+    assert.equal(backup.prompts.find((prompt) => prompt.id === 'sort-c').lastUsedAt, null);
+
+    await replaceStoredPrompts([LOCAL_ONLY_PROMPT]);
+    const localBefore = await readStored();
+    assert.deepEqual(localBefore.prompts, [{ ...LOCAL_ONLY_PROMPT, pinned: false, lastUsedAt: null }]);
+
+    await page.locator('#import-file').setInputFiles(roundtripPath);
+    await page.locator('#import-dialog').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#import-mode-merge').isChecked(), true);
+    assert.equal(await page.locator('#import-confirm').textContent(), '合并并导入 5 条');
+    await page.locator('#import-confirm').click();
+    await page.locator('#import-dialog').waitFor({ state: 'hidden' });
+
+    let stored = await readStored();
+    assert.deepEqual(stored.prompts, [...localBefore.prompts, ...backup.prompts]);
+    assert.equal(stored.prompts.length, 6);
+    assert.equal(new Set(stored.prompts.map((prompt) => prompt.id)).size, 6);
+    const mergedPinned = stored.prompts.find((prompt) => prompt.id === 'sort-b');
+    assert.equal(mergedPinned.pinned, true);
+    assert.equal(mergedPinned.lastUsedAt, null);
+    assert.equal(await cardByTitle('乙·置顶开发').locator('.pinned-badge').isVisible(), true);
+    assert.deepEqual(await visibleTitles(), [
+      '乙·置顶开发',
+      '丁·最近使用',
+      '戊·较早使用',
+      '只在本机的条目',
+      '甲·普通开发',
+      '丙·普通学习'
+    ]);
+
+    // 同一份备份再合并一次：没有新增，不产生重复 ID，置顶状态与数量不变。
+    await page.locator('#import-file').setInputFiles(roundtripPath);
+    await page.locator('#import-dialog').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#import-confirm').isDisabled(), true);
+    assert.equal(await page.locator('#import-confirm').textContent(), '没有可合并的新提示词');
+    await page.locator('#import-cancel').click();
+    await page.locator('#import-dialog').waitFor({ state: 'hidden' });
+    assert.deepEqual(await readStored(), stored);
+    assert.equal(await page.locator('.prompt-card').count(), 6);
+
+    // 选择覆盖导入则用备份中的置顶状态与使用时间完整替换当前数据。
+    await page.locator('#import-file').setInputFiles(roundtripPath);
+    await page.locator('#import-dialog').waitFor({ state: 'visible' });
+    await page.locator('#import-mode-overwrite').check();
+    assert.equal(await page.locator('#import-confirm').textContent(), '覆盖并导入 5 条');
+    await page.locator('#import-confirm').click();
+    await page.locator('#import-dialog').waitFor({ state: 'hidden' });
+    stored = await readStored();
+    assert.deepEqual(stored.prompts, backup.prompts);
+    assert.deepEqual(await visibleTitles(), [
+      '乙·置顶开发',
+      '丁·最近使用',
+      '戊·较早使用',
+      '甲·普通开发',
+      '丙·普通学习'
+    ]);
+    assert.equal(await cardByTitle('乙·置顶开发').locator('.pinned-badge').isVisible(), true);
+    assert.equal(await cardByTitle('乙·置顶开发').locator('.pin-label').textContent(), '取消置顶');
+    assert.equal(await cardByTitle('只在本机的条目').count(), 0);
+
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await readStored(), stored);
+    assert.deepEqual(await visibleTitles(), [
+      '乙·置顶开发',
+      '丁·最近使用',
+      '戊·较早使用',
+      '甲·普通开发',
+      '丙·普通学习'
+    ]);
+  });
+
+  await runTest('导入旧版 JSON：缺少置顶和使用时间字段也能合并、覆盖，并自动补默认值', async () => {
+    const oldBackup = {
+      app: '提示词收藏夹',
+      version: 1,
+      exportedAt: '2025-05-01T08:00:00.000Z',
+      prompts: LEGACY_PROMPTS.slice(0, 2).map((prompt, index) => ({
+        ...prompt,
+        id: 'old-backup-' + (index + 1),
+        title: prompt.title + '（旧备份）'
+      }))
+    };
+    const oldBackupPath = path.join(importDir, 'legacy-without-sorting-fields.json');
+    await writeFile(oldBackupPath, JSON.stringify(oldBackup, null, 2), 'utf8');
+    const expectedRestored = oldBackup.prompts.map((prompt) => ({
+      ...prompt,
+      pinned: false,
+      lastUsedAt: null
+    }));
+
+    await replaceStoredPrompts(SORT_FIXTURE);
+    const before = await readStored();
+    await page.locator('#import-file').setInputFiles(oldBackupPath);
+    await page.locator('#import-dialog').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#import-mode-merge').isChecked(), true);
+    assert.equal(await page.locator('#import-confirm').textContent(), '合并并导入 2 条');
+    await page.locator('#import-confirm').click();
+    await page.locator('#import-dialog').waitFor({ state: 'hidden' });
+    let stored = await readStored();
+    assert.equal(stored.prompts.length, 7);
+    assert.deepEqual(stored.prompts, [...before.prompts, ...expectedRestored]);
+    assert.equal(new Set(stored.prompts.map((prompt) => prompt.id)).size, 7);
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await readStored(), stored);
+
+    await page.locator('#import-file').setInputFiles(oldBackupPath);
+    await page.locator('#import-dialog').waitFor({ state: 'visible' });
+    await page.locator('#import-mode-overwrite').check();
+    assert.equal(await page.locator('#import-confirm').textContent(), '覆盖并导入 2 条');
+    await page.locator('#import-confirm').click();
+    await page.locator('#import-dialog').waitFor({ state: 'hidden' });
+    stored = await readStored();
+    assert.deepEqual(stored.prompts, expectedRestored);
+    assert.deepEqual(await visibleTitles(), oldBackup.prompts.map((prompt) => prompt.title));
+    for (const prompt of expectedRestored) {
+      const card = cardByTitle(prompt.title);
+      assert.equal(await card.locator('.pinned-badge').isVisible(), false);
+      assert.equal(await card.locator('.pin-label').textContent(), '置顶');
+      assert.equal(await card.locator('[data-action="pin"]').getAttribute('aria-pressed'), 'false');
+    }
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await readStored(), stored);
+    assert.deepEqual(await visibleTitles(), oldBackup.prompts.map((prompt) => prompt.title));
+  });
+
+  await runTest('390px 手机：置顶标记与置顶/取消置顶按钮不溢出、够大，状态切换正常', async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await replaceStoredPrompts(SORT_FIXTURE);
+    const initialOrder = ['乙·置顶开发', '丁·最近使用', '戊·较早使用', '甲·普通开发', '丙·普通学习'];
+    assert.deepEqual(await visibleTitles(), initialOrder);
+    assert.equal(await cardByTitle('乙·置顶开发').locator('.pinned-badge').isVisible(), true);
+    assert.equal(await cardByTitle('乙·置顶开发').locator('.pin-label').textContent(), '取消置顶');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+    const pinButtons = await page.locator('[data-action="pin"]').evaluateAll((buttons) =>
+      buttons.map((button) => {
+        const rect = button.getBoundingClientRect();
+        return {
+          label: button.getAttribute('aria-label'),
+          width: rect.width,
+          height: rect.height,
+          left: rect.left,
+          right: rect.right
+        };
+      })
+    );
+    assert.equal(pinButtons.length, 5);
+    for (const button of pinButtons) {
+      assert.ok(button.height >= 44, button.label + ' 高度不足 44px：' + JSON.stringify(button));
+      assert.ok(button.width >= 44, button.label + ' 宽度不足 44px：' + JSON.stringify(button));
+      assert.ok(button.left >= 0 && button.right <= 390.5, button.label + ' 超出屏幕：' + JSON.stringify(button));
+    }
+    await page.screenshot({ path: path.join(shotsDir, 'mobile-pinned.png'), fullPage: true });
+
+    await cardByTitle('乙·置顶开发').locator('[data-action="pin"]').click();
+    assert.deepEqual(await visibleTitles(), [
+      '丁·最近使用',
+      '戊·较早使用',
+      '甲·普通开发',
+      '乙·置顶开发',
+      '丙·普通学习'
+    ]);
+    assert.equal(await cardByTitle('乙·置顶开发').locator('.pin-label').textContent(), '置顶');
+    assert.equal(await cardByTitle('乙·置顶开发').locator('.pinned-badge').isVisible(), false);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+    await cardByTitle('乙·置顶开发').locator('[data-action="pin"]').click();
+    assert.deepEqual(await visibleTitles(), initialOrder);
+    assert.equal(await cardByTitle('乙·置顶开发').locator('.pin-label').textContent(), '取消置顶');
+    assert.equal(await cardByTitle('乙·置顶开发').locator('.pinned-badge').isVisible(), true);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await visibleTitles(), initialOrder);
+    await page.setViewportSize({ width: 1280, height: 900 });
   });
 
   await runTest('运行期间没有脚本错误，也没有请求外部网络', async () => {

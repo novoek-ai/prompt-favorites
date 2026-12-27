@@ -567,6 +567,22 @@ button {
   overflow-wrap: anywhere;
 }
 
+.pinned-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
 .card-tags {
   display: flex;
   flex: 1 1 auto;
@@ -623,6 +639,30 @@ button {
 .btn-copy.is-copied {
   border-color: var(--accent-strong);
   background: var(--accent-strong);
+}
+
+.btn-pin {
+  flex: none;
+  margin-left: auto;
+  padding: 0 7px;
+  gap: 5px;
+  color: var(--muted);
+}
+
+.btn-pin:hover,
+.btn-pin[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.btn-pin .icon {
+  width: 17px;
+  height: 17px;
+}
+
+.btn-pin[aria-pressed="true"] .icon {
+  fill: currentColor;
+  stroke-width: 1.6;
 }
 
 .btn-delete:hover {
@@ -685,7 +725,7 @@ button {
 
 .card-count {
   flex: none;
-  margin-left: auto;
+  margin-left: 0;
   color: var(--muted);
   font-size: 13px;
   line-height: 1.4;
