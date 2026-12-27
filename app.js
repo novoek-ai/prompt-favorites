@@ -9,6 +9,9 @@
   const COPY_FEEDBACK_MS = 2000;
   const TOAST_DEFAULT_MS = 2800;
   const MAX_BACKUP_BYTES = 10 * 1024 * 1024;
+  const RECOVERED_TITLE = '未命名提示词';
+  const RECOVERED_TAG = '未分类';
+  const RECOVERED_CONTENT = '（原条目缺少正文，请编辑补充。）';
 
   const SEED_DEFINITIONS = [
     {
@@ -137,22 +140,130 @@
     });
   }
 
-  function isValidPrompt(value) {
-    return (
-      value !== null &&
-      typeof value === 'object' &&
-      typeof value.id === 'string' &&
-      value.id.length > 0 &&
-      typeof value.title === 'string' &&
-      value.title.trim().length > 0 &&
-      typeof value.content === 'string' &&
-      value.content.trim().length > 0 &&
-      Array.isArray(value.tags) &&
-      value.tags.length > 0 &&
-      value.tags.every(function (tag) {
-        return typeof tag === 'string' && tag.trim().length > 0;
-      })
-    );
+  function normalizeStoredText(value, fallback) {
+    if (typeof value === 'string' && value.trim()) {
+      return value;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return String(value);
+    }
+    if (typeof value === 'boolean') {
+      return String(value);
+    }
+    return fallback;
+  }
+
+  function normalizeStoredTags(value) {
+    if (!Array.isArray(value)) {
+      return [RECOVERED_TAG];
+    }
+    const seen = new Set();
+    const tags = [];
+    value.forEach(function (tag) {
+      let normalized = '';
+      if (typeof tag === 'string') {
+        normalized = tag.trim();
+      } else if (typeof tag === 'number' && Number.isFinite(tag)) {
+        normalized = String(tag);
+      } else if (typeof tag === 'boolean') {
+        normalized = String(tag);
+      }
+      if (normalized && !seen.has(normalized)) {
+        seen.add(normalized);
+        tags.push(normalized);
+      }
+    });
+    return tags.length ? tags : [RECOVERED_TAG];
+  }
+
+  // 存储里的旧条目可能来自旧版本、手工编辑或旧的导入逻辑。
+  // 这里只补齐缺失或无法使用的字段，不丢弃条目，也不改动仍然有效的内容。
+  function normalizeStoredPrompt(rawPrompt, seenIds, now) {
+    const isRecord =
+      rawPrompt !== null && typeof rawPrompt === 'object' && !Array.isArray(rawPrompt);
+    const source = isRecord
+      ? rawPrompt
+      : {
+          content:
+            typeof rawPrompt === 'string'
+              ? rawPrompt
+              : rawPrompt === null || rawPrompt === undefined
+                ? ''
+                : JSON.stringify(rawPrompt)
+        };
+    let needsRepair = !isRecord;
+    let needsSafetyCopy = !isRecord;
+
+    let id = null;
+    if (typeof source.id === 'string') {
+      id = source.id.trim();
+    } else if (typeof source.id === 'number' && Number.isFinite(source.id)) {
+      id = String(source.id);
+    }
+    if (!id || seenIds.has(id)) {
+      do {
+        id = makeId();
+      } while (seenIds.has(id));
+      needsRepair = true;
+      needsSafetyCopy = true;
+    }
+    if (id !== source.id) {
+      needsRepair = true;
+    }
+    seenIds.add(id);
+
+    const title = normalizeStoredText(source.title, RECOVERED_TITLE);
+    if (title !== source.title) {
+      needsRepair = true;
+      needsSafetyCopy = true;
+    }
+
+    const content = normalizeStoredText(source.content, RECOVERED_CONTENT);
+    if (content !== source.content) {
+      needsRepair = true;
+      needsSafetyCopy = true;
+    }
+
+    const tags = normalizeStoredTags(source.tags);
+    if (!Array.isArray(source.tags) || JSON.stringify(tags) !== JSON.stringify(source.tags)) {
+      needsRepair = true;
+      needsSafetyCopy = true;
+    }
+
+    const pinned = typeof source.pinned === 'boolean' ? source.pinned : false;
+    if (typeof source.pinned !== 'boolean') {
+      needsRepair = true;
+    }
+    const lastUsedAt = normalizeStoredLastUsedAt(source.lastUsedAt);
+    if (source.lastUsedAt !== null && source.lastUsedAt !== lastUsedAt) {
+      needsRepair = true;
+    }
+
+    let createdAt = source.createdAt;
+    let updatedAt = source.updatedAt;
+    if (typeof createdAt !== 'string' || !createdAt.trim()) {
+      createdAt = now;
+      needsRepair = true;
+    }
+    if (typeof updatedAt !== 'string' || !updatedAt.trim()) {
+      updatedAt = createdAt;
+      needsRepair = true;
+    }
+
+    return {
+      prompt: {
+        id: id,
+        title: title,
+        tags: tags,
+        content: content,
+        createdAt: createdAt,
+        updatedAt: updatedAt,
+        pinned: pinned,
+        lastUsedAt: lastUsedAt
+      },
+      needsRepair: needsRepair,
+      needsSafetyCopy: needsSafetyCopy
+    };
   }
 
   function loadPrompts() {
@@ -179,51 +290,42 @@
 
     try {
       const data = JSON.parse(raw);
-      if (
-        data === null ||
-        typeof data !== 'object' ||
-        data.version !== DATA_VERSION ||
-        !Array.isArray(data.prompts)
-      ) {
+      const isCurrentVersion = data !== null && typeof data === 'object' && data.version === DATA_VERSION;
+      const isUnversioned = data !== null && typeof data === 'object' && data.version === undefined;
+      if ((!isCurrentVersion && !isUnversioned) || !Array.isArray(data.prompts)) {
         throw new Error('Unexpected data format');
       }
 
       const seenIds = new Set();
-      let needsMigration = false;
-      const prompts = data.prompts.map(function (prompt) {
-        if (!isValidPrompt(prompt) || seenIds.has(prompt.id)) {
-          throw new Error('Invalid prompt');
-        }
-        seenIds.add(prompt.id);
-        const pinned = typeof prompt.pinned === 'boolean' ? prompt.pinned : false;
-        if (typeof prompt.pinned !== 'boolean') {
+      const now = new Date().toISOString();
+      let needsMigration = !isCurrentVersion;
+      let needsSafetyCopy = false;
+      const prompts = data.prompts.map(function (rawPrompt) {
+        const normalized = normalizeStoredPrompt(rawPrompt, seenIds, now);
+        if (normalized.needsRepair) {
           needsMigration = true;
         }
-        const lastUsedAt = normalizeStoredLastUsedAt(prompt.lastUsedAt);
-        if (prompt.lastUsedAt !== null && prompt.lastUsedAt !== lastUsedAt) {
-          needsMigration = true;
+        if (normalized.needsSafetyCopy) {
+          needsSafetyCopy = true;
         }
-        return {
-          id: prompt.id,
-          title: prompt.title,
-          tags: prompt.tags.map(function (tag) {
-            return tag.trim();
-          }),
-          content: prompt.content,
-          createdAt: typeof prompt.createdAt === 'string' ? prompt.createdAt : '',
-          updatedAt: typeof prompt.updatedAt === 'string' ? prompt.updatedAt : '',
-          pinned: pinned,
-          lastUsedAt: lastUsedAt
-        };
+        return normalized.prompt;
       });
 
       if (needsMigration) {
+        if (needsSafetyCopy) {
+          // 写回归一化结果前留一份原文，极端情况下仍可手动找回未识别的数据。
+          try {
+            window.localStorage.setItem(STORAGE_KEY + ':before-repair:' + Date.now(), raw);
+          } catch (backupError) {
+            // 空间不足时不阻断无损补齐；主存储写回失败会在下面给出提示。
+          }
+        }
         const migrated = persistPrompts(prompts);
         return {
           prompts: prompts,
           warning: migrated
             ? null
-            : '旧版收藏已补齐置顶和最近使用字段，但无法写回浏览器本地存储，刷新后可能不会保留。'
+            : '收藏中的旧字段已自动补齐，但无法写回浏览器本地存储，刷新后可能不会保留。'
         };
       }
 

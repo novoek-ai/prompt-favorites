@@ -1415,6 +1415,371 @@ async function run() {
     await page.setViewportSize({ width: 1280, height: 900 });
   });
 
+  await runTest('回归：原有、导入和新建条目都能置顶、取消置顶，刷新保持且总数不变', async () => {
+    await replaceStoredPrompts(LEGACY_PROMPTS);
+    const originalStored = await readStored();
+    const importedPrompt = {
+      id: 'imported-pin-regression',
+      title: '导入的置顶条目',
+      tags: ['导入'],
+      content: '这是通过导入备份加入的正文。\n置顶后应保留全部内容。',
+      createdAt: '2026-12-20T08:00:00.000Z',
+      updatedAt: '2026-12-20T08:00:00.000Z'
+    };
+    const importedBackup = {
+      app: '提示词收藏夹',
+      version: 1,
+      exportedAt: '2026-12-20T08:05:00.000Z',
+      prompts: [importedPrompt]
+    };
+    const importPath = path.join(importDir, 'pin-regression-imported.json');
+    await writeFile(importPath, JSON.stringify(importedBackup, null, 2), 'utf8');
+    await page.locator('#import-file').setInputFiles(importPath);
+    await page.locator('#import-dialog').waitFor({ state: 'visible' });
+    await page.locator('#import-confirm').click();
+    await page.locator('#import-dialog').waitFor({ state: 'hidden' });
+
+    const originalOrder = ['修页面问题', '做新功能', '解释概念', '导入的置顶条目'];
+    const baseline = await readStored();
+    assert.deepEqual(
+      baseline.prompts,
+      originalStored.prompts.concat({ ...importedPrompt, pinned: false, lastUsedAt: null })
+    );
+    assert.equal(baseline.prompts.length, 4);
+    assert.deepEqual(await visibleTitles(), originalOrder);
+
+    async function assertPinState(title, pinned) {
+      const card = cardByTitle(title);
+      assert.equal(await card.locator('.pin-label').textContent(), pinned ? '取消置顶' : '置顶');
+      assert.equal(
+        await card.locator('[data-action="pin"]').getAttribute('aria-pressed'),
+        pinned ? 'true' : 'false'
+      );
+      assert.equal(await card.locator('.pinned-badge').isVisible(), pinned);
+    }
+
+    // 导入前不存在于列表中的真实导入条目。
+    await cardByTitle('导入的置顶条目').locator('[data-action="pin"]').click();
+    assert.deepEqual(await visibleTitles(), [
+      '导入的置顶条目',
+      '修页面问题',
+      '做新功能',
+      '解释概念'
+    ]);
+    assert.equal(await page.locator('#toast-message').textContent(), '已置顶');
+    await assertPinState('导入的置顶条目', true);
+    let stored = await readStored();
+    assert.equal(stored.prompts.length, 4);
+    assert.deepEqual(
+      stored.prompts,
+      baseline.prompts.map((prompt) =>
+        prompt.id === importedPrompt.id ? { ...prompt, pinned: true } : prompt
+      )
+    );
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await visibleTitles(), [
+      '导入的置顶条目',
+      '修页面问题',
+      '做新功能',
+      '解释概念'
+    ]);
+    await assertPinState('导入的置顶条目', true);
+    assert.deepEqual(await readStored(), stored);
+
+    await cardByTitle('导入的置顶条目').locator('[data-action="pin"]').click();
+    assert.equal(await page.locator('#toast-message').textContent(), '已取消置顶');
+    await assertPinState('导入的置顶条目', false);
+    assert.deepEqual(await visibleTitles(), originalOrder);
+    assert.deepEqual(await readStored(), baseline);
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await visibleTitles(), originalOrder);
+    await assertPinState('导入的置顶条目', false);
+    assert.deepEqual(await readStored(), baseline);
+
+    // 升级前就存在的原有条目。
+    await cardByTitle('做新功能').locator('[data-action="pin"]').click();
+    assert.deepEqual(await visibleTitles(), [
+      '做新功能',
+      '修页面问题',
+      '解释概念',
+      '导入的置顶条目'
+    ]);
+    await assertPinState('做新功能', true);
+    stored = await readStored();
+    assert.equal(stored.prompts.length, 4);
+    assert.equal(stored.prompts.find((prompt) => prompt.title === '做新功能').pinned, true);
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await visibleTitles(), [
+      '做新功能',
+      '修页面问题',
+      '解释概念',
+      '导入的置顶条目'
+    ]);
+    await assertPinState('做新功能', true);
+    await cardByTitle('做新功能').locator('[data-action="pin"]').click();
+    assert.deepEqual(await visibleTitles(), originalOrder);
+    await assertPinState('做新功能', false);
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await visibleTitles(), originalOrder);
+    await assertPinState('做新功能', false);
+    assert.deepEqual(await readStored(), baseline);
+
+    // 通过“新增提示词”新建的条目。
+    await page.locator('#add-prompt').click();
+    await page.locator('#prompt-title').fill('新建的置顶条目');
+    await page.locator('#prompt-tags').fill('新条目');
+    await page.locator('#prompt-content').fill('这是新建条目的正文，置顶后刷新仍应保留。');
+    await page.locator('#save-prompt').click();
+    await page.locator('#prompt-dialog').waitFor({ state: 'hidden' });
+    stored = await readStored();
+    assert.equal(stored.prompts.length, 5);
+    const created = stored.prompts.find((prompt) => prompt.title === '新建的置顶条目');
+    assert.ok(created);
+    assert.equal(created.pinned, false);
+    assert.equal(created.lastUsedAt, null);
+    await cardByTitle('新建的置顶条目').locator('[data-action="pin"]').click();
+    assert.equal(await page.locator('#toast-message').textContent(), '已置顶');
+    await assertPinState('新建的置顶条目', true);
+    stored = await readStored();
+    assert.equal(stored.prompts.length, 5);
+    assert.equal(stored.prompts.find((prompt) => prompt.id === created.id).pinned, true);
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.equal((await visibleTitles())[0], '新建的置顶条目');
+    await assertPinState('新建的置顶条目', true);
+    assert.equal((await readStored()).prompts.length, 5);
+    await cardByTitle('新建的置顶条目').locator('[data-action="pin"]').click();
+    await assertPinState('新建的置顶条目', false);
+    await page.reload({ waitUntil: 'networkidle' });
+    await assertPinState('新建的置顶条目', false);
+    stored = await readStored();
+    assert.equal(stored.prompts.length, 5);
+    assert.ok(stored.prompts.every((prompt) => prompt.pinned === false));
+  });
+
+  await runTest('数据修复：缺 ID、重复 ID 或缺其他字段的旧条目自动补齐，原有内容不丢且都能置顶', async () => {
+    const fixedTime = '2026-01-02T03:04:05.000Z';
+    const rawPrompts = [
+      {
+        title: '缺 ID 的导入条目',
+        tags: ['导入', '旧数据'],
+        content: '导入时缺少 ID 的正文。\n第二行也必须保留。',
+        createdAt: fixedTime,
+        updatedAt: fixedTime
+      },
+      {
+        id: 'keep-valid',
+        title: '原本完整且已置顶的条目',
+        tags: ['原有'],
+        content: '完整条目的正文和状态都不应改变。',
+        createdAt: fixedTime,
+        updatedAt: fixedTime,
+        pinned: true,
+        lastUsedAt: '2026-01-03T03:04:05.000Z'
+      },
+      {
+        id: 'legacy-without-new-fields',
+        title: '只有旧字段的原有条目',
+        tags: ['原有'],
+        content: '旧版正文保持不变。',
+        createdAt: '2025-01-01T00:00:00.000Z',
+        updatedAt: '2025-01-02T00:00:00.000Z'
+      },
+      {
+        id: 'duplicate-id',
+        title: '重复 ID 的第一条',
+        tags: ['旧数据'],
+        content: '重复 ID 的第一条正文。',
+        createdAt: fixedTime,
+        updatedAt: fixedTime
+      },
+      {
+        id: 'duplicate-id',
+        title: '重复 ID 的第二条',
+        tags: ['旧数据'],
+        content: '重复 ID 的第二条正文。',
+        createdAt: fixedTime,
+        updatedAt: fixedTime
+      },
+      {
+        id: 'missing-fields',
+        title: '缺少标签、正文和时间的条目'
+      },
+      {
+        id: 42,
+        title: '数字 ID 的条目',
+        tags: ['旧数据'],
+        content: '数字 ID 也应能置顶。',
+        createdAt: fixedTime,
+        updatedAt: fixedTime
+      }
+    ];
+    const rawPayload = { version: 1, prompts: rawPrompts };
+    await page.evaluate(
+      ({ key, payload }) => {
+        window.localStorage.clear();
+        window.localStorage.setItem(key, JSON.stringify(payload));
+      },
+      { key: STORAGE_KEY, payload: rawPayload }
+    );
+    await page.reload({ waitUntil: 'networkidle' });
+
+    const repaired = await readStored();
+    assert.equal(repaired.version, 1);
+    assert.equal(repaired.prompts.length, rawPrompts.length);
+    assert.equal(new Set(repaired.prompts.map((prompt) => prompt.id)).size, rawPrompts.length);
+    for (const prompt of repaired.prompts) {
+      assert.equal(typeof prompt.id, 'string');
+      assert.ok(prompt.id.trim());
+      assert.equal(typeof prompt.title, 'string');
+      assert.ok(prompt.title.trim());
+      assert.equal(typeof prompt.content, 'string');
+      assert.ok(prompt.content.trim());
+      assert.ok(Array.isArray(prompt.tags) && prompt.tags.length > 0);
+      assert.equal(typeof prompt.pinned, 'boolean');
+      assert.ok(prompt.lastUsedAt === null || typeof prompt.lastUsedAt === 'string');
+      assert.ok(typeof prompt.createdAt === 'string' && prompt.createdAt.trim());
+      assert.ok(typeof prompt.updatedAt === 'string' && prompt.updatedAt.trim());
+    }
+    rawPrompts.forEach((rawPrompt, index) => {
+      const prompt = repaired.prompts[index];
+      if (typeof rawPrompt.title === 'string') {
+        assert.equal(prompt.title, rawPrompt.title);
+      }
+      if (typeof rawPrompt.content === 'string') {
+        assert.equal(prompt.content, rawPrompt.content);
+      }
+      if (Array.isArray(rawPrompt.tags)) {
+        assert.deepEqual(prompt.tags, rawPrompt.tags);
+      }
+      if (rawPrompt.id !== undefined && index !== 4) {
+        assert.equal(prompt.id, String(rawPrompt.id));
+      }
+    });
+    assert.notEqual(repaired.prompts[3].id, repaired.prompts[4].id);
+    // 重复 ID 保留第一条原 ID，只给后来冲突的条目生成新 ID。
+    assert.equal(repaired.prompts[3].id, 'duplicate-id');
+    assert.notEqual(repaired.prompts[4].id, 'duplicate-id');
+    assert.ok(repaired.prompts[4].id.trim());
+    assert.equal(repaired.prompts[6].id, '42');
+    assert.equal(repaired.prompts[0].pinned, false);
+    assert.equal(repaired.prompts[0].lastUsedAt, null);
+    assert.equal(repaired.prompts[1].pinned, true);
+    assert.equal(repaired.prompts[1].lastUsedAt, '2026-01-03T03:04:05.000Z');
+    assert.equal(repaired.prompts[2].pinned, false);
+    assert.equal(repaired.prompts[2].lastUsedAt, null);
+    assert.deepEqual(repaired.prompts[5].tags, ['未分类']);
+    assert.ok(repaired.prompts[5].content.trim());
+
+    const rawKeyInfo = await page.evaluate((key) => {
+      const keys = Object.keys(window.localStorage).filter((name) => name.startsWith(key + ':before-repair:'));
+      return { count: keys.length, value: keys.length === 1 ? window.localStorage.getItem(keys[0]) : null };
+    }, STORAGE_KEY);
+    assert.equal(rawKeyInfo.count, 1);
+    assert.equal(rawKeyInfo.value, JSON.stringify(rawPayload));
+
+    const repairedOrder = [
+      '原本完整且已置顶的条目',
+      '缺 ID 的导入条目',
+      '只有旧字段的原有条目',
+      '重复 ID 的第一条',
+      '重复 ID 的第二条',
+      '缺少标签、正文和时间的条目',
+      '数字 ID 的条目'
+    ];
+    assert.deepEqual(await visibleTitles(), repairedOrder);
+    const generatedId = repaired.prompts[0].id;
+    const missingIdCard = cardByTitle('缺 ID 的导入条目');
+    assert.equal(await missingIdCard.getAttribute('data-id'), generatedId);
+    assert.equal(await missingIdCard.locator('.pin-label').textContent(), '置顶');
+    await missingIdCard.locator('[data-action="pin"]').click();
+    assert.equal(await page.locator('#toast-message').textContent(), '已置顶');
+    assert.deepEqual(await visibleTitles(), [
+      '缺 ID 的导入条目',
+      '原本完整且已置顶的条目',
+      '只有旧字段的原有条目',
+      '重复 ID 的第一条',
+      '重复 ID 的第二条',
+      '缺少标签、正文和时间的条目',
+      '数字 ID 的条目'
+    ]);
+    const missingIdPinnedCard = cardByTitle('缺 ID 的导入条目');
+    assert.equal(await missingIdPinnedCard.getAttribute('data-id'), generatedId);
+    assert.equal(await missingIdPinnedCard.locator('.pin-label').textContent(), '取消置顶');
+    assert.equal(await missingIdPinnedCard.locator('.pinned-badge').isVisible(), true);
+    assert.equal(await missingIdPinnedCard.locator('[data-action="pin"]').getAttribute('aria-pressed'), 'true');
+    let stored = await readStored();
+    assert.equal(stored.prompts.length, rawPrompts.length);
+    assert.equal(stored.prompts[0].id, generatedId);
+    assert.equal(stored.prompts[0].pinned, true);
+    assert.equal(stored.prompts[0].title, rawPrompts[0].title);
+    assert.equal(stored.prompts[0].content, rawPrompts[0].content);
+    assert.equal(stored.prompts[1].pinned, true);
+
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await readStored(), stored);
+    assert.deepEqual(await visibleTitles(), [
+      '缺 ID 的导入条目',
+      '原本完整且已置顶的条目',
+      '只有旧字段的原有条目',
+      '重复 ID 的第一条',
+      '重复 ID 的第二条',
+      '缺少标签、正文和时间的条目',
+      '数字 ID 的条目'
+    ]);
+    assert.equal(await cardByTitle('缺 ID 的导入条目').locator('.pin-label').textContent(), '取消置顶');
+    assert.equal(
+      (await page.evaluate((key) => Object.keys(window.localStorage).filter((name) => name.startsWith(key + ':before-repair:')).length, STORAGE_KEY)),
+      1
+    );
+
+    await cardByTitle('缺 ID 的导入条目').locator('[data-action="pin"]').click();
+    assert.equal(await page.locator('#toast-message').textContent(), '已取消置顶');
+    assert.equal(await cardByTitle('缺 ID 的导入条目').locator('.pin-label').textContent(), '置顶');
+    assert.equal(await cardByTitle('缺 ID 的导入条目').locator('.pinned-badge').isVisible(), false);
+    assert.equal(await cardByTitle('缺 ID 的导入条目').getAttribute('data-id'), generatedId);
+    assert.deepEqual(await visibleTitles(), repairedOrder);
+    stored = await readStored();
+    assert.equal(stored.prompts.length, rawPrompts.length);
+    assert.equal(stored.prompts[0].pinned, false);
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.deepEqual(await visibleTitles(), repairedOrder);
+    assert.deepEqual(await readStored(), stored);
+
+    // 重复 ID 的第二条、数字 ID、缺正文等经过补齐的条目也要能单独置顶。
+    for (const title of ['重复 ID 的第二条', '数字 ID 的条目', '缺少标签、正文和时间的条目']) {
+      const card = cardByTitle(title);
+      assert.equal(await card.locator('.pin-label').textContent(), '置顶');
+      await card.locator('[data-action="pin"]').click();
+      assert.equal(await page.locator('#toast-message').textContent(), '已置顶');
+      assert.equal(await cardByTitle(title).locator('.pin-label').textContent(), '取消置顶');
+      assert.equal(await cardByTitle(title).locator('.pinned-badge').isVisible(), true);
+      assert.equal((await readStored()).prompts.length, rawPrompts.length);
+      await cardByTitle(title).locator('[data-action="pin"]').click();
+      assert.equal(await cardByTitle(title).locator('.pin-label').textContent(), '置顶');
+      assert.equal((await readStored()).prompts.length, rawPrompts.length);
+    }
+    assert.equal((await readStored()).prompts[1].pinned, true);
+    assert.equal((await readStored()).prompts[1].title, rawPrompts[1].title);
+    assert.equal((await readStored()).prompts[1].content, rawPrompts[1].content);
+  });
+
+  await runTest('更新生效：页面实际加载带版本号的新脚本和样式，不再混用旧版置顶代码', async () => {
+    const assets = await page.evaluate(() => ({
+      script: document.querySelector('script[src]').getAttribute('src'),
+      style: document.querySelector('link[rel="stylesheet"]').getAttribute('href')
+    }));
+    assert.match(assets.script, /^app\.js\?v=\d+$/);
+    assert.match(assets.style, /^styles\.css\?v=\d+$/);
+    assert.ok(
+      Array.from(new Set(requests)).some((url) => /\/app\.js\?v=\d+$/.test(url)),
+      '浏览器实际请求的 app.js 应带版本号'
+    );
+    assert.ok(
+      Array.from(new Set(requests)).some((url) => /\/styles\.css\?v=\d+$/.test(url)),
+      '浏览器实际请求的 styles.css 应带版本号'
+    );
+  });
+
   await runTest('运行期间没有脚本错误，也没有请求外部网络', async () => {
     assert.deepEqual(runtimeErrors, []);
     const external = Array.from(new Set(requests)).filter((url) => !url.startsWith(origin));
