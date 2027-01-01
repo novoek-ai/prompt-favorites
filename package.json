@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node server.mjs",
     "test": "node tests/e2e.mjs",
+    "test:tags": "node tests/tag-filter.mjs",
     "test:file": "node tests/file-check.mjs",
     "screenshots": "node tests/screenshots.mjs"
   },

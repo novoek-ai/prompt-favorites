@@ -476,6 +476,21 @@ button {
   color: rgba(255, 255, 255, 0.74);
 }
 
+.tag-toggle {
+  flex: none;
+  border-style: dashed;
+  border-color: #9fb0a4;
+  background: var(--surface-soft);
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+.tag-toggle:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
 /* 列表 */
 
 .library {
@@ -1163,6 +1178,39 @@ button {
 
 .toast--error {
   background: var(--danger-strong);
+}
+
+/* 桌面端收起时，全部、8 个标签和展开按钮必须保持在同一行。 */
+
+/* 只有宽度足够时，收起状态才强制单行；较窄的平板让它自然换行，避免标签文字被截断。 */
+@media (min-width: 1024px) {
+  .tag-filter--collapsed {
+    flex-wrap: nowrap;
+  }
+
+  .tag-filter--collapsed .tag-button[data-tag-action="all"] {
+    flex: none;
+  }
+
+  .tag-filter--collapsed .tag-button[data-tag-action="tag"] {
+    flex: 0 1 auto;
+    min-width: 0;
+    gap: 5px;
+    padding-right: 11px;
+    padding-left: 11px;
+    overflow: hidden;
+  }
+
+  .tag-filter--collapsed .tag-button[data-tag-action="tag"] .tag-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tag-filter--collapsed .tag-toggle {
+    padding-right: 12px;
+    padding-left: 12px;
+  }
 }
 
 /* 窄屏 */

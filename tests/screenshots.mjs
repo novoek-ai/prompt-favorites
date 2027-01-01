@@ -61,6 +61,44 @@ function startLocalServer() {
   });
 }
 
+// 48 个标签、13 条提示词的真实数量级样例，用来展示标签区收起和展开两种状态。
+// 前 8 个标签的次数为 11、8、7、7、6、5、5、4；次数相同的标签故意不按名称排列。
+function buildTagFixture() {
+  const names = [
+    '深入', '入门', '写作', '阅读', '复盘', '决策', '学习', '效率',
+    '知识问答', '编程', '英语', '翻译', '总结', '会议纪要', '邮件', '周报',
+    '数据分析', '表格', '演示文稿', '产品设计', '用户研究', '需求分析', '测试', '调试',
+    '架构', '数据库', '网络安全', '自动化', '图像生成', '视频脚本', '文案', '营销',
+    '运营', '客服', '招聘', '面试', '项目管理', '时间管理', '沟通', '演讲',
+    '谈判', '财务', '法律', '医疗', '教育', '亲子', '旅行', '摄影'
+  ];
+  const counts = [11, 8, 7, 7, 6, 5, 5, 4, 3, 3, 3, 2, 2, 2, 2, ...Array(33).fill(1)];
+  const prompts = Array.from({ length: 13 }, (_, index) => ({
+    id: 'tag-filter-' + index,
+    title: '标签样本 ' + String(index + 1).padStart(2, '0'),
+    tags: [],
+    content: '用于展示标签筛选区的折叠和展开。',
+    createdAt: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+    updatedAt: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+    pinned: false,
+    lastUsedAt: null
+  }));
+  let cursor = 0;
+  names.forEach((name, tagIndex) => {
+    for (let used = 0; used < counts[tagIndex]; used += 1) {
+      let tries = 0;
+      while (prompts[cursor].tags.length >= 8 || prompts[cursor].tags.includes(name)) {
+        cursor = (cursor + 1) % prompts.length;
+        tries += 1;
+        if (tries > prompts.length) throw new Error('截图样例装不下标签：' + name);
+      }
+      prompts[cursor].tags.push(name);
+      cursor = (cursor + 1) % prompts.length;
+    }
+  });
+  return prompts;
+}
+
 let browser;
 const fixtureDir = path.join(root, 'tests', '.screenshot-fixture');
 try {
@@ -155,8 +193,26 @@ try {
   await page.locator('#import-cancel').click();
   await page.locator('#import-dialog').waitFor({ state: 'hidden' });
 
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(baseUrl, { waitUntil: 'networkidle' });
+  await page.evaluate((prompts) => {
+    localStorage.setItem('prompt-favorites:v1', JSON.stringify({ version: 1, prompts }));
+  }, buildTagFixture());
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.screenshot({ path: path.join(outputDir, 'tags-desktop-collapsed.png') });
+  await page.locator('.tag-toggle').click();
+  await page.screenshot({ path: path.join(outputDir, 'tags-desktop-expanded.png') });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.screenshot({ path: path.join(outputDir, 'tags-mobile-collapsed.png') });
+  await page.locator('.tag-toggle').click();
+  await page.locator('.tag-filter').screenshot({
+    path: path.join(outputDir, 'tags-mobile-expanded.png')
+  });
+
   await context.close();
-  console.log(`已生成 8 张界面截图：${outputDir}`);
+  console.log(`已生成 12 张界面截图：${outputDir}`);
 } finally {
   if (browser) await browser.close();
   if (serverProcess) serverProcess.kill();

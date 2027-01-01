@@ -5,6 +5,7 @@
   const DATA_VERSION = 1;
   const MAX_TITLE_LENGTH = 80;
   const MAX_TAGS = 8;
+  const COLLAPSED_TAG_COUNT = 8;
   const MAX_TAG_LENGTH = 24;
   const COPY_FEEDBACK_MS = 2000;
   const TOAST_DEFAULT_MS = 2800;
@@ -40,6 +41,7 @@
     prompts: [],
     query: '',
     activeTag: null,
+    tagsExpanded: false,
     expandedIds: new Set(),
     editingId: null,
     deletingId: null,
@@ -439,6 +441,12 @@
         return;
       }
 
+      if (target.dataset.tagAction === 'toggle') {
+        state.tagsExpanded = !state.tagsExpanded;
+        renderAll({ action: 'toggle' });
+        return;
+      }
+
       if (target.dataset.tagAction === 'all') {
         state.activeTag = null;
         renderAll({ action: 'all' });
@@ -512,9 +520,15 @@
         counts.set(tag, (counts.get(tag) || 0) + 1);
       });
     });
-    return Array.from(counts, function (entry) {
-      return { name: entry[0], count: entry[1] };
-    });
+    return Array.from(counts, function (entry, index) {
+      return { name: entry[0], count: entry[1], originalIndex: index };
+    })
+      .sort(function (a, b) {
+        return b.count - a.count || a.originalIndex - b.originalIndex;
+      })
+      .map(function (tag) {
+        return { name: tag.name, count: tag.count };
+      });
   }
 
   function renderAll(focusTag) {
@@ -540,13 +554,45 @@
     allButton.setAttribute('aria-label', '全部标签，' + state.prompts.length + ' 条提示词');
     dom.tagFilter.appendChild(allButton);
 
-    tags.forEach(function (tag) {
+    const hasToggle = tags.length > COLLAPSED_TAG_COUNT;
+    const collapsed = hasToggle && !state.tagsExpanded;
+    dom.tagFilter.classList.toggle('tag-filter--collapsed', collapsed);
+
+    let visibleTags = tags;
+    if (collapsed) {
+      const selectedIndex =
+        state.activeTag === null
+          ? -1
+          : tags.findIndex(function (tag) {
+              return tag.name === state.activeTag;
+            });
+      if (selectedIndex >= COLLAPSED_TAG_COUNT) {
+        // 已选标签不在前 8 个时放到「全部」后面，占一个可见名额。
+        visibleTags = [tags[selectedIndex]].concat(tags.slice(0, COLLAPSED_TAG_COUNT - 1));
+      } else {
+        visibleTags = tags.slice(0, COLLAPSED_TAG_COUNT);
+      }
+    }
+
+    visibleTags.forEach(function (tag) {
       const button = createTagButton(tag.name, tag.count, state.activeTag === tag.name);
       button.dataset.tagAction = 'tag';
       button.dataset.tagName = tag.name;
       button.setAttribute('aria-label', '标签“' + tag.name + '”，' + tag.count + ' 条提示词');
       dom.tagFilter.appendChild(button);
     });
+
+    if (hasToggle) {
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'tag-button tag-toggle';
+      toggle.dataset.tagAction = 'toggle';
+      toggle.setAttribute('aria-expanded', String(state.tagsExpanded));
+      toggle.textContent = state.tagsExpanded
+        ? '收起标签 ▴'
+        : '展开其余 ' + (tags.length - visibleTags.length) + ' 个标签 ▾';
+      dom.tagFilter.appendChild(toggle);
+    }
 
     if (!focusTag) {
       return;
@@ -557,11 +603,19 @@
       if (focusTag.action === 'all') {
         return button.dataset.tagAction === 'all';
       }
+      if (focusTag.action === 'toggle') {
+        return button.dataset.tagAction === 'toggle';
+      }
       return button.dataset.tagAction === 'tag' && button.dataset.tagName === focusTag.name;
     });
 
     if (target) {
       target.focus({ preventScroll: true });
+    }
+
+    if (focusTag.action === 'toggle' && !state.tagsExpanded) {
+      // 收起后标签区会变矮；把它带回视口，确保已选标签和收起按钮都看得见。
+      dom.tagFilter.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   }
 
@@ -1042,7 +1096,6 @@
     if (!wasEditing) {
       isComposingQuery = false;
       state.query = '';
-      state.activeTag = null;
       dom.searchInput.value = '';
     }
 
@@ -1553,7 +1606,6 @@
 
     state.prompts = nextPrompts;
     state.query = '';
-    state.activeTag = null;
     state.expandedIds.clear();
     isComposingQuery = false;
     dom.searchInput.value = '';
